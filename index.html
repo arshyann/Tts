@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice-Controlled Dictation</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f4f7f6;
+            color: #333;
+            max-width: 600px;
+            margin: 2rem auto;
+            padding: 20px;
+            border-radius: 10px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+            background: white;
+        }
+        h2 { text-align: center; color: #2c3e50; }
+        textarea {
+            width: 100%; height: 150px; padding: 15px; box-sizing: border-box;
+            border: 1px solid #ccc; border-radius: 8px; font-size: 16px;
+            resize: vertical; margin-bottom: 10px; line-height: 1.5;
+        }
+        .control-group { margin-bottom: 15px; background: #ecf0f1; padding: 10px; border-radius: 8px; }
+        label { font-weight: bold; display: block; margin-bottom: 5px; }
+        select, input[type="range"] { width: 100%; padding: 8px; border-radius: 5px; border: 1px solid #bdc3c7; }
+        .val-display { font-weight: bold; color: #2980b9; float: right; }
+        .buttons { display: flex; gap: 10px; margin-top: 15px; }
+        button {
+            flex: 1; padding: 12px; font-size: 16px; font-weight: bold; cursor: pointer;
+            border: none; border-radius: 5px; color: white; transition: 0.2s;
+        }
+        #playBtn { background-color: #27ae60; }
+        #playBtn:hover { background-color: #2ecc71; }
+        #stopBtn { background-color: #c0392b; }
+        #stopBtn:hover { background-color: #e74c3c; }
+        #statusBox {
+            margin-top: 15px; padding: 15px; background: #e8f8f5; border-left: 5px solid #1abc9c;
+            font-size: 18px; font-weight: bold; min-height: 25px; border-radius: 4px;
+        }
+        .mic-active { background: #fdedec !important; border-left: 5px solid #e74c3c !important; }
+    </style>
+</head>
+<body>
+
+    <h2>Voice-Controlled Dictation</h2>
+    
+    <textarea id="textInput" spellcheck="false"> </textarea>
+
+    <div class="control-group">
+        <label for="voiceSelect">Select Voice:</label>
+        <select id="voiceSelect"></select>
+    </div>
+
+    <div class="control-group">
+        <label>Voice Speed: <span id="rateValue" class="val-display">0.8x</span></label>
+        <input type="range" id="rate" min="0.1" max="1.5" value="0.8" step="0.1">
+    </div>
+
+    <div class="control-group">
+        <label>Words per Chunk: <span id="chunkValue" class="val-display">3 words</span></label>
+        <input type="range" id="chunkSize" min="1" max="15" value="3" step="1">
+    </div>
+
+    <div class="buttons">
+        <button id="playBtn">▶ Start Dictation</button>
+        <button id="stopBtn">⏹ Stop / Reset</button>
+    </div>
+
+    <div id="statusBox">Ready to read...</div>
+
+    <script>
+        // Check for Speech Recognition support (Chrome/Edge)
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) {
+            alert("Your browser does not support voice recognition. Please use Google Chrome or Microsoft Edge.");
+        }
+
+        const synth = window.speechSynthesis;
+        const recognition = new SpeechRecognition();
+        
+        // Recognition settings
+        recognition.continuous = false;
+        recognition.interimResults = false;
+        recognition.lang = 'en-US';
+
+        let voices = [];
+        let chunks = [];
+        let currentChunkIndex = 0;
+        let isPlaying = false;
+        let isWaitingForMic = false;
+
+        // UI Elements
+        const textInput = document.getElementById('textInput');
+        const voiceSelect = document.getElementById('voiceSelect');
+        const rate = document.getElementById('rate');
+        const chunkSize = document.getElementById('chunkSize');
+        const statusBox = document.getElementById('statusBox');
+
+        // Update displays
+        rate.oninput = () => document.getElementById('rateValue').textContent = rate.value + 'x';
+        chunkSize.oninput = () => document.getElementById('chunkValue').textContent = chunkSize.value + ' words';
+
+        // Load Voices
+        function populateVoiceList() {
+            voices = synth.getVoices();
+            voiceSelect.innerHTML = '';
+            voices.forEach((voice, i) => {
+                const option = document.createElement('option');
+                option.textContent = `${voice.name} (${voice.lang})`;
+                option.value = i;
+                voiceSelect.appendChild(option);
+            });
+        }
+        populateVoiceList();
+        if (speechSynthesis.onvoiceschanged !== undefined) speechSynthesis.onvoiceschanged = populateVoiceList;
+
+        // Break text into chunks
+        function prepareChunks() {
+            const words = textInput.value.trim().split(/\s+/);
+            const size = parseInt(chunkSize.value, 10);
+            chunks = [];
+            for (let i = 0; i < words.length; i += size) {
+                chunks.push(words.slice(i, i + size).join(' '));
+            }
+        }
+
+        // Play the next chunk
+        function playNextChunk() {
+            if (!isPlaying || currentChunkIndex >= chunks.length) {
+                statusBox.textContent = "✅ Finished reading.";
+                statusBox.classList.remove('mic-active');
+                isPlaying = false;
+                isWaitingForMic = false;
+                return;
+            }
+
+            isWaitingForMic = false;
+            statusBox.classList.remove('mic-active');
+            
+            const textToSpeak = chunks[currentChunkIndex];
+            statusBox.textContent = "🔊 " + textToSpeak; 
+            
+            const utterThis = new SpeechSynthesisUtterance(textToSpeak);
+            utterThis.rate = parseFloat(rate.value);
+            if (voices.length > 0) utterThis.voice = voices[voiceSelect.value];
+
+            // When it finishes speaking, turn on the mic
+            utterThis.onend = () => {
+                if (!isPlaying) return;
+                currentChunkIndex++;
+                if (currentChunkIndex < chunks.length) {
+                    startListening();
+                } else {
+                    statusBox.textContent = "✅ Finished reading.";
+                    isPlaying = false;
+                }
+            };
+
+            synth.speak(utterThis);
+        }
+
+        // Microphone Listening Logic
+        function startListening() {
+            if (!isPlaying) return;
+            isWaitingForMic = true;
+            statusBox.classList.add('mic-active');
+            statusBox.textContent = "🎤 Listening... (Say 'hmm', 'mhm', or 'next')";
+            
+            try {
+                recognition.start();
+            } catch (e) {
+                // Ignore if it's already started
+            }
+        }
+
+        // When the microphone hears something
+        recognition.onresult = (event) => {
+            const transcript = event.results[0][0].transcript.toLowerCase().trim();
+            console.log("Heard:", transcript); // Useful for debugging in the browser console
+
+            // Check if what you said matches our keywords
+            if (transcript.includes("hm") || transcript.includes("hmm") || transcript.includes("mhm") || transcript.includes("next") || transcript.includes("okay") || transcript.includes("yes")) {
+                recognition.stop();
+                isWaitingForMic = false;
+                playNextChunk();
+            }
+        };
+
+        // If the mic turns off without hearing the command, restart it (unless we hit Stop)
+        recognition.onend = () => {
+            if (isPlaying && isWaitingForMic) {
+                recognition.start();
+            }
+        };
+
+        // Start Button
+        document.getElementById('playBtn').addEventListener('click', () => {
+            synth.cancel();
+            recognition.stop();
+            prepareChunks();
+            if (chunks.length === 0) return;
+            
+            currentChunkIndex = 0;
+            isPlaying = true;
+            playNextChunk();
+        });
+
+        // Stop Button
+        document.getElementById('stopBtn').addEventListener('click', () => {
+            isPlaying = false;
+            isWaitingForMic = false;
+            synth.cancel();
+            recognition.stop();
+            statusBox.classList.remove('mic-active');
+            statusBox.textContent = "⏹ Stopped.";
+        });
+    </script>
+
+</body>
+</html>
