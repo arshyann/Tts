@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SyncTube P2P — Host-Controlled Watch Party</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #171a21;
+      --panel-light: #20242e;
+      --border: #2a2f3a;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --green: #22c55e;
+      --red: #ef4444;
+      --yellow: #eab308;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+    body { background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
+
+    .modal-overlay {
+      position: fixed; inset: 0; background: rgba(10, 12, 16, 0.92);
+      backdrop-filter: blur(8px); display: flex; align-items: center; justify-content: center; z-index: 1000;
+    }
+    .modal-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+      padding: 32px; width: 90%; max-width: 400px; text-align: center;
+    }
+    .modal-card h1 {
+      font-size: 1.6rem; margin-bottom: 8px;
+      background: linear-gradient(90deg, #818cf8, #c084fc);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .modal-card p { color: var(--muted); font-size: 0.9rem; margin-bottom: 20px; }
+
+    input[type="text"], input[type="url"] {
+      width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text);
+      padding: 12px 14px; border-radius: 10px; font-size: 0.95rem; outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+
+    button {
+      background: var(--accent); color: white; border: none; padding: 11px 16px;
+      border-radius: 10px; font-weight: 600; font-size: 0.9rem; cursor: pointer;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary { background: var(--panel-light); border: 1px solid var(--border); }
+    button.danger {
+      background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.3);
+    }
+
+    header {
+      background: var(--panel); border-bottom: 1px solid var(--border); padding: 12px 20px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.15rem; }
+    .badge {
+      font-size: 0.72rem; padding: 3px 8px; border-radius: 99px;
+      background: var(--panel-light); border: 1px solid var(--border); color: var(--muted); font-weight: 600;
+    }
+    .badge.live { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.4); color: #f87171; }
+
+    .room-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .user-chip {
+      display: flex; align-items: center; gap: 6px; background: var(--panel-light);
+      padding: 6px 12px; border-radius: 99px; font-size: 0.85rem; border: 1px solid var(--border);
+    }
+
+    #lobbyView { flex: 1; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .lobby-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 20px; width: 100%; max-width: 780px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 24px; display: flex; flex-direction: column; gap: 14px; }
+    .card p { font-size: 0.88rem; color: var(--muted); line-height: 1.5; }
+
+    #roomView {
+      display: none; flex: 1; grid-template-columns: 1fr 340px; gap: 16px;
+      padding: 16px; max-width: 1600px; width: 100%; margin: 0 auto;
+    }
+    @media (max-width: 960px) { #roomView { grid-template-columns: 1fr; } }
+
+    .video-section { display: flex; flex-direction: column; gap: 12px; }
+    .host-bar {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+    }
+    .host-bar input { flex: 1; min-width: 220px; }
+
+    .player-wrapper {
+      position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000;
+      border-radius: 14px; overflow: hidden; border: 1px solid var(--border);
+    }
+    #player { width: 100%; height: 100%; }
+
+    /* Viewers get a click shield so only the host can pause/seek/skip; hosts have full player access */
+    .viewer-shield {
+      position: absolute; inset: 0; z-index: 10; background: transparent;
+      display: none; align-items: flex-end; justify-content: flex-start; padding: 14px;
+      pointer-events: auto; cursor: not-allowed;
+    }
+    .viewer-shield.active { display: flex; }
+
+    .status-pill {
+      background: rgba(15, 17, 21, 0.88); border: 1px solid rgba(255,255,255,0.14);
+      padding: 6px 12px; border-radius: 99px; font-size: 0.78rem; font-weight: 600;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
+    .dot.red { background: var(--red); }
+    .dot.yellow { background: var(--yellow); }
+
+    .video-overlay-msg {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; color: var(--muted); gap: 8px;
+      z-index: 5; background: #0a0c10; text-align: center; padding: 20px;
+    }
+
+    .sidebar { display: flex; flex-direction: column; gap: 12px; height: calc(100vh - 100px); min-height: 520px; }
+    .panel-box { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; }
+    .panel-header { padding: 12px 14px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 0.9rem; display: flex; align-items: center; justify-content: space-between; }
+    .users-list { padding: 8px 12px; max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+    .user-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; background: var(--panel-light); border-radius: 8px; font-size: 0.85rem; }
+    .user-status { font-size: 0.72rem; display: flex; align-items: center; gap: 5px; color: var(--muted); }
+
+    .chat-box { flex: 1; }
+    .messages { flex: 1; padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+    .msg { background: var(--panel-light); padding: 8px 12px; border-radius: 10px; font-size: 0.88rem; line-height: 1.4; word-break: break-word; }
+    .msg.system { background: transparent; color: var(--muted); font-size: 0.78rem; text-align: center; padding: 2px; }
+    .msg .sender { font-weight: 700; color: #a5b4fc; margin-right: 6px; font-size: 0.82rem; }
+    .msg.me { background: rgba(99, 102, 241, 0.22); border: 1px solid rgba(99, 102, 241, 0.35); align-self: flex-end; max-width: 90%; }
+    .chat-input { padding: 10px; border-top: 1px solid var(--border); display: flex; gap: 8px; }
+    .hidden { display: none !important; }
+    .status-bar { font-size: 0.82rem; color: var(--muted); display: flex; justify-content: space-between; align-items: center; padding: 0 4px; gap: 8px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+
+  <div id="nameModal" class="modal-overlay">
+    <div class="modal-card">
+      <h1>SyncTube P2P</h1>
+      <p>Enter your display name to host or join a room.</p>
+      <input type="text" id="usernameInput" placeholder="e.g. Arshyan" maxlength="20" autofocus />
+      <button style="width:100%; margin-top:14px;" onclick="saveUsername()">Continue</button>
+    </div>
+  </div>
+
+  <header>
+    <div class="brand">
+      <span>SyncTube P2P</span>
+      <span id="roleBadge" class="badge hidden">VIEWER</span>
+      <span id="liveBadge" class="badge live hidden">● ROOM ACTIVE</span>
+    </div>
+    <div class="room-controls">
+      <div class="user-chip"><span class="dot"></span><span id="displayNameLabel">Guest</span></div>
+      <div id="roomIdBox" class="user-chip hidden" style="cursor:pointer;" onclick="copyRoomId()">
+        <span>Room:</span><strong id="roomIdText">---</strong><span style="font-size:0.75rem; color:#818cf8;">Copy</span>
+      </div>
+      <button id="leaveBtn" class="danger hidden" onclick="leaveRoom()">Leave</button>
+    </div>
+  </header>
+
+  <main id="lobbyView">
+    <div class="lobby-grid">
+      <div class="card">
+        <h2>Host a Room</h2>
+        <p>Full video controls: play, pause, seek, and skip. Viewers follow your actions automatically.</p>
+        <button onclick="hostRoom()">Create & Host Room</button>
+        <p id="hostStatus" style="font-size:0.8rem; color:#818cf8;"></p>
+      </div>
+      <div class="card">
+        <h2>Join a Room</h2>
+        <p>Paste the Room ID shared by the host. Controls are locked for viewers so only the host manages playback.</p>
+        <input type="text" id="joinRoomInput" placeholder="Enter Room ID..." />
+        <button class="secondary" onclick="joinRoom()">Join Room</button>
+        <p id="joinStatus" style="font-size:0.8rem; color:#f87171;"></p>
+      </div>
+    </div>
+  </main>
+
+  <main id="roomView">
+    <section class="video-section">
+      <div id="hostControls" class="host-bar hidden">
+        <input type="url" id="ytUrlInput" placeholder="Paste YouTube URL or Video ID" />
+        <button onclick="loadHostVideo()">Load Video</button>
+        <button class="secondary" onclick="hostPlay()">Play</button>
+        <button class="secondary" onclick="hostPause()">Pause</button>
+        <button class="secondary" onclick="hostSkip(10)">+10s</button>
+        <button class="secondary" onclick="hostSyncNow()">Sync Viewers</button>
+      </div>
+
+      <div class="player-wrapper">
+        <div id="videoPlaceholder" class="video-overlay-msg">
+          <h3 id="placeholderTitle">Waiting for Host to load a video...</h3>
+          <p id="placeholderSub">Host controls play, pause, and skipping.</p>
+        </div>
+        <div id="player"></div>
+        <div id="viewerShield" class="viewer-shield">
+          <div class="status-pill">
+            <span class="dot yellow"></span>
+            <span id="viewerPlaybackState">HOST CONTROLS ONLY</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-bar">
+        <span id="syncInfo">Connected via PeerJS • Host-controlled playback</span>
+        <button id="unmuteBtn" class="secondary hidden" style="padding:5px 10px; font-size:0.78rem;" onclick="unmuteVideo()">Unmute Audio</button>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="panel-box">
+        <div class="panel-header"><span>Live Users</span><span id="userCount" class="badge">0 online</span></div>
+        <div id="usersList" class="users-list"></div>
+      </div>
+      <div class="panel-box chat-box">
+        <div class="panel-header"><span>Room Chat</span></div>
+        <div id="chatMessages" class="messages"></div>
+        <form class="chat-input" onsubmit="sendChat(event)">
+          <input type="text" id="chatInput" placeholder="Type a message..." maxlength="250" autocomplete="off" />
+          <button type="submit">Send</button>
+        </form>
+      </div>
+    </aside>
+  </main>
+
+  <script src="https://www.youtube.com/iframe_api"></script>
+  <script>
+    let username = localStorage.getItem('synctube_username') || '';
+    let peer = null;
+    let isHost = false;
+    let roomId = '';
+    let hostConn = null;
+    let clientConns = {};
+    let users = {};
+
+    let ytPlayer = null;
+    let ytReady = false;
+    let playbackState = {
+      videoId: null,
+      isPlaying: false,
+      time: 0,
+      updatedAt: Date.now()
+    };
+    let hostBroadcastTimer = null;
+    let heartbeatInterval = null;
+    let applyingRemoteCommand = false;
+
+    window.addEventListener('DOMContentLoaded', () => {
+      if (username) document.getElementById('usernameInput').value = username;
+      document.getElementById('usernameInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') saveUsername();
+      });
+    });
+
+    function saveUsername() {
+      const val = document.getElementById('usernameInput').value.trim();
+      if (!val) return alert('Please enter a name.');
+      username = val;
+      localStorage.setItem('synctube_username', username);
+      document.getElementById('displayNameLabel').textContent = username;
+      document.getElementById('nameModal').classList.add('hidden');
+    }
+
+    function onYouTubeIframeAPIReady() {
+      const playerVars = {
+        autoplay: 1,
+        controls: 1,
+        disablekb: 0,
+        modestbranding: 1,
+        rel: 0,
+        playsinline: 1
+      };
+      if (location.protocol.startsWith('http')) {
+        playerVars.origin = location.origin;
+      }
+
+      ytPlayer = new YT.Player('player', {
+        height: '100%',
+        width: '100%',
+        videoId: '',
+        playerVars,
+        events: {
+          onReady: () => {
+            ytReady = true;
+            if (playbackState.videoId) applyPlaybackState(playbackState, true);
+          },
+          onStateChange: (e) => {
+            if (!isHost || applyingRemoteCommand || !playbackState.videoId) return;
+            const currentTime = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+            if (e.data === YT.PlayerState.PLAYING) {
+              playbackState = { ...playbackState, isPlaying: true, time: currentTime, updatedAt: Date.now() };
+              broadcastState();
+            } else if (e.data === YT.PlayerState.PAUSED) {
+              playbackState = { ...playbackState, isPlaying: false, time: currentTime, updatedAt: Date.now() };
+              broadcastState();
+            }
+          },
+          onError: (e) => {
+            const ph = document.getElementById('videoPlaceholder');
+            document.getElementById('placeholderTitle').textContent = `YouTube Embed Error ${e.data}`;
+            document.getElementById('placeholderSub').textContent =
+              (e.data === 150 || e.data === 153)
+                ? 'This video blocks embedding or is missing a valid HTTP/HTTPS origin.'
+                : 'Try another YouTube link.';
+            ph.classList.remove('hidden');
+          }
+        }
+      });
+    }
+
+    function extractVideoId(url) {
+      if (!url) return null;
+      url = url.trim();
+      if (/^[a-zA-Z0-9_-]{11}$/.test(url)) return url;
+      const match = url.match(/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=|live\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+      return match ? match[1] : null;
+    }
+
+    function computeCurrentTime(state) {
+      if (!state.isPlaying) return state.time;
+      return Math.max(0, state.time + (Date.now() - state.updatedAt) / 1000);
+    }
+
+    function applyPlaybackState(state, forceReload = false) {
+      playbackState = { ...state };
+      document.getElementById('videoPlaceholder').classList.add('hidden');
+      document.getElementById('liveBadge').classList.remove('hidden');
+
+      const targetTime = computeCurrentTime(state);
+      const pillText = document.getElementById('viewerPlaybackState');
+      if (pillText) {
+        pillText.textContent = state.isPlaying ? 'HOST PLAYING • LOCKED' : 'PAUSED BY HOST • LOCKED';
+      }
+
+      if (!ytReady || !ytPlayer || !state.videoId) return;
+
+      applyingRemoteCommand = true;
+      const loadedId = ytPlayer.getVideoData ? ytPlayer.getVideoData().video_id : '';
+      if (forceReload || loadedId !== state.videoId) {
+        ytPlayer.loadVideoById({ videoId: state.videoId, startSeconds: targetTime });
+        if (!state.isPlaying) {
+          setTimeout(() => { ytPlayer.pauseVideo(); }, 400);
+        }
+      } else {
+        const current = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : targetTime;
+        if (Math.abs(current - targetTime) > 1.5) {
+          ytPlayer.seekTo(targetTime, true);
+        }
+        if (state.isPlaying) {
+          ytPlayer.playVideo();
+          if (!isHost && ytPlayer.isMuted && ytPlayer.isMuted()) {
+            document.getElementById('unmuteBtn').classList.remove('hidden');
+          }
+        } else {
+          ytPlayer.pauseVideo();
+        }
+      }
+      setTimeout(() => { applyingRemoteCommand = false; }, 350);
+    }
+
+    function unmuteVideo() {
+      if (ytPlayer && ytPlayer.unMute) {
+        ytPlayer.unMute();
+        ytPlayer.setVolume(100);
+        document.getElementById('unmuteBtn').classList.add('hidden');
+      }
+    }
+
+    function broadcastState() {
+      if (!isHost) return;
+      broadcast({ type: 'STATE', state: playbackState });
+    }
+
+    function loadHostVideo() {
+      if (!isHost) return;
+      const videoId = extractVideoId(document.getElementById('ytUrlInput').value);
+      if (!videoId) return alert('Invalid YouTube URL or Video ID.');
+      playbackState = { videoId, isPlaying: true, time: 0, updatedAt: Date.now() };
+      applyPlaybackState(playbackState, true);
+      broadcastState();
+      const msg = `${username} loaded a video.`;
+      addSystemMessage(msg);
+      broadcast({ type: 'SYSTEM', text: msg });
+    }
+
+    function hostPlay() {
+      if (!isHost || !ytReady || !playbackState.videoId) return;
+      const t = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : computeCurrentTime(playbackState);
+      playbackState = { ...playbackState, isPlaying: true, time: t, updatedAt: Date.now() };
+      ytPlayer.playVideo();
+      broadcastState();
+    }
+
+    function hostPause() {
+      if (!isHost || !ytReady || !playbackState.videoId) return;
+      const t = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : computeCurrentTime(playbackState);
+      playbackState = { ...playbackState, isPlaying: false, time: t, updatedAt: Date.now() };
+      ytPlayer.pauseVideo();
+      broadcastState();
+    }
+
+    function hostSkip(seconds) {
+      if (!isHost || !ytReady || !playbackState.videoId) return;
+      const t = Math.max(0, (ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0) + seconds);
+      playbackState = { ...playbackState, time: t, updatedAt: Date.now() };
+      ytPlayer.seekTo(t, true);
+      broadcastState();
+    }
+
+    function hostSyncNow() {
+      if (!isHost || !ytReady || !playbackState.videoId) return;
+      const t = ytPlayer.getCurrentTime ? ytPlayer.getCurrentTime() : 0;
+      const playing = ytPlayer.getPlayerState ? ytPlayer.getPlayerState() === YT.PlayerState.PLAYING : playbackState.isPlaying;
+      playbackState = { ...playbackState, isPlaying: playing, time: t, updatedAt: Date.now() };
+      broadcastState();
+      addSystemMessage('Synced all viewers to your current timestamp.');
+    }
+
+    function sendPresenceUpdate() {
+      const watching = document.visibilityState === 'visible';
+      if (isHost && peer && users[peer.id]) {
+        users[peer.id].watching = watching;
+        broadcast({ type: 'USERS', users });
+        renderUsers();
+      } else if (hostConn && hostConn.open) {
+        hostConn.send({ type: 'PRESENCE', watching });
+      }
+    }
+
+    document.addEventListener('visibilitychange', sendPresenceUpdate);
+    window.addEventListener('beforeunload', () => { if (peer) peer.destroy(); });
+
+    function enterRoomUI() {
+      document.getElementById('lobbyView').style.display = 'none';
+      document.getElementById('roomView').style.display = 'grid';
+      document.getElementById('roomIdBox').classList.remove('hidden');
+      document.getElementById('leaveBtn').classList.remove('hidden');
+      document.getElementById('roomIdText').textContent = roomId;
+
+      const badge = document.getElementById('roleBadge');
+      badge.classList.remove('hidden');
+      badge.textContent = isHost ? 'HOST' : 'VIEWER';
+
+      const shield = document.getElementById('viewerShield');
+      if (isHost) {
+        shield.classList.remove('active');
+        document.getElementById('hostControls').classList.remove('hidden');
+        hostBroadcastTimer = setInterval(() => {
+          if (playbackState.videoId && ytReady && ytPlayer.getCurrentTime) {
+            const playing = ytPlayer.getPlayerState() === YT.PlayerState.PLAYING;
+            playbackState = { ...playbackState, isPlaying: playing, time: ytPlayer.getCurrentTime(), updatedAt: Date.now() };
+            broadcastState();
+          }
+        }, 4000);
+      } else {
+        shield.classList.add('active');
+      }
+
+      heartbeatInterval = setInterval(sendPresenceUpdate, 4000);
+    }
+
+    function hostRoom() {
+      document.getElementById('hostStatus').textContent = 'Creating room...';
+      isHost = true;
+      peer = new Peer();
+
+      peer.on('open', (id) => {
+        roomId = id;
+        users = { [id]: { name: username, isHost: true, watching: true } };
+        enterRoomUI();
+        renderUsers();
+        addSystemMessage(`Room created! Share ID: ${id}`);
+      });
+
+      peer.on('connection', (conn) => {
+        clientConns[conn.peer] = conn;
+        conn.on('data', (data) => handleHostReceive(conn, data));
+        conn.on('close', () => {
+          const left = users[conn.peer];
+          delete clientConns[conn.peer];
+          delete users[conn.peer];
+          broadcast({ type: 'USERS', users });
+          renderUsers();
+          if (left) {
+            const msg = `${left.name} left the room.`;
+            addSystemMessage(msg);
+            broadcast({ type: 'SYSTEM', text: msg });
+          }
+        });
+      });
+
+      peer.on('error', (err) => { document.getElementById('hostStatus').textContent = 'Error: ' + err.message; });
+    }
+
+    function joinRoom() {
+      const targetId = document.getElementById('joinRoomInput').value.trim();
+      if (!targetId) return (document.getElementById('joinStatus').textContent = 'Enter a Room ID.');
+      document.getElementById('joinStatus').textContent = 'Connecting...';
+      isHost = false;
+      roomId = targetId;
+      peer = new Peer();
+
+      peer.on('open', () => {
+        hostConn = peer.connect(targetId, { reliable: true });
+        hostConn.on('open', () => {
+          enterRoomUI();
+          hostConn.send({ type: 'JOIN', name: username, watching: document.visibilityState === 'visible' });
+        });
+        hostConn.on('data', handleViewerReceive);
+        hostConn.on('close', () => {
+          addSystemMessage('Disconnected from host.');
+          document.getElementById('viewerPlaybackState').textContent = 'HOST DISCONNECTED';
+        });
+      });
+
+      peer.on('error', (err) => { document.getElementById('joinStatus').textContent = 'Could not join: ' + err.message; });
+    }
+
+    function leaveRoom() {
+      clearInterval(hostBroadcastTimer);
+      clearInterval(heartbeatInterval);
+      if (peer) peer.destroy();
+      location.reload();
+    }
+
+    function copyRoomId() {
+      navigator.clipboard.writeText(roomId).then(() => addSystemMessage('Room ID copied!'));
+    }
+
+    function broadcast(payload, excludeId = null) {
+      Object.entries(clientConns).forEach(([id, conn]) => {
+        if (id !== excludeId && conn.open) conn.send(payload);
+      });
+    }
+
+    function handleHostReceive(conn, data) {
+      if (data.type === 'JOIN') {
+        users[conn.peer] = { name: data.name || 'Guest', isHost: false, watching: !!data.watching };
+        broadcast({ type: 'USERS', users });
+        renderUsers();
+        if (playbackState.videoId) {
+          const currentTime = (ytReady && ytPlayer.getCurrentTime) ? ytPlayer.getCurrentTime() : computeCurrentTime(playbackState);
+          const playing = (ytReady && ytPlayer.getPlayerState) ? ytPlayer.getPlayerState() === YT.PlayerState.PLAYING : playbackState.isPlaying;
+          conn.send({ type: 'STATE', state: { ...playbackState, isPlaying: playing, time: currentTime, updatedAt: Date.now() } });
+        }
+        const msg = `${users[conn.peer].name} joined the room.`;
+        addSystemMessage(msg);
+        broadcast({ type: 'SYSTEM', text: msg });
+      }
+      if (data.type === 'PRESENCE' && users[conn.peer]) {
+        users[conn.peer].watching = !!data.watching;
+        broadcast({ type: 'USERS', users });
+        renderUsers();
+      }
+      if (data.type === 'CHAT') {
+        const msgObj = { type: 'CHAT', name: data.name, text: data.text, senderId: conn.peer };
+        addChatMessage(msgObj.name, msgObj.text, false);
+        broadcast(msgObj, conn.peer);
+      }
+    }
+
+    function handleViewerReceive(data) {
+      if (data.type === 'USERS') { users = data.users; renderUsers(); }
+      if (data.type === 'STATE') { applyPlaybackState(data.state, false); }
+      if (data.type === 'CHAT') { addChatMessage(data.name, data.text, data.senderId === peer.id); }
+      if (data.type === 'SYSTEM') { addSystemMessage(data.text); }
+    }
+
+    function renderUsers() {
+      const list = document.getElementById('usersList');
+      list.innerHTML = '';
+      const entries = Object.entries(users);
+      document.getElementById('userCount').textContent = `${entries.length} online`;
+      entries.forEach(([id, u]) => {
+        const row = document.createElement('div');
+        row.className = 'user-row';
+        row.innerHTML = `
+          <span><strong>${escapeHtml(u.name)}</strong> ${u.isHost ? '<span class="badge">HOST</span>' : ''}</span>
+          <span class="user-status"><span class="dot ${u.watching ? '' : 'yellow'}"></span> ${u.watching ? 'Watching' : 'Not watching'}</span>
+        `;
+        list.appendChild(row);
+      });
+    }
+
+    function sendChat(e) {
+      e.preventDefault();
+      const input = document.getElementById('chatInput');
+      const text = input.value.trim();
+      if (!text) return;
+      const msgObj = { type: 'CHAT', name: username, text, senderId: peer ? peer.id : 'me' };
+      addChatMessage(username, text, true);
+      if (isHost) broadcast(msgObj);
+      else if (hostConn && hostConn.open) hostConn.send(msgObj);
+      input.value = '';
+    }
+
+    function addChatMessage(sender, text, isMe) {
+      const box = document.getElementById('chatMessages');
+      const div = document.createElement('div');
+      div.className = `msg ${isMe ? 'me' : ''}`;
+      div.innerHTML = `<span class="sender">${escapeHtml(sender)}:</span>${escapeHtml(text)}`;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function addSystemMessage(text) {
+      const box = document.getElementById('chatMessages');
+      const div = document.createElement('div');
+      div.className = 'msg system';
+      div.textContent = text;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, (m) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[m]));
+    }
+  </script>
+</body>
+</html>
